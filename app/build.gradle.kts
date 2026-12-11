@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.novaflow.launcher"
     compileSdk = 34
-    defaultConfig { applicationId = "com.novaflow.launcher"; minSdk = 26; targetSdk = 33; versionCode = 13; versionName = "7.3" }
+    defaultConfig { applicationId = "com.novaflow.launcher"; minSdk = 26; targetSdk = 33; versionCode = 14; versionName = "8.0" }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -14,4 +14,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.core:core-splashscreen:1.0.1")
 }
