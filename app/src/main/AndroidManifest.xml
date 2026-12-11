@@ -3,9 +3,9 @@
     <uses-permission android:name="android.permission.WRITE_SETTINGS" tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <queries><intent><action android:name="com.novalauncher.THEME"/></intent><intent><action android:name="org.adw.launcher.THEMES"/></intent><intent><action android:name="com.anddoes.launcher.THEME"/></intent><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
-    <application android:label="NovaFlow" android:theme="@style/AppTheme" android:allowBackup="false">
+    <application android:label="NovaFlow" android:icon="@mipmap/nova_launcher" android:roundIcon="@mipmap/nova_launcher" android:theme="@style/AppTheme" android:allowBackup="false">
         <service android:name=".MessageListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"><intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter></service>
-        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:theme="@style/AppTheme.Starting">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.HOME"/><category android:name="android.intent.category.DEFAULT"/></intent-filter>
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>

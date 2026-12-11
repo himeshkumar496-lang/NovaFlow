@@ -1,1 +1,15 @@
-<resources><style name="AppTheme" parent="android:style/Theme.Material.NoActionBar"><item name="android:windowLightStatusBar">false</item><item name="android:statusBarColor">#10152B</item><item name="android:navigationBarColor">#10152B</item></style></resources>
+<resources>
+    <color name="nova_surface">#10152B</color>
+    <color name="nova_icon_background">#000000</color>
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/nova_surface</item>
+        <item name="android:statusBarColor">@color/nova_surface</item>
+        <item name="android:navigationBarColor">@color/nova_surface</item>
+    </style>
+    <style name="AppTheme.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/nova_surface</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/nova_logo_inset</item>
+        <item name="postSplashScreenTheme">@style/AppTheme</item>
+    </style>
+</resources>

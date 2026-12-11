@@ -9,7 +9,16 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.FastOutSlowInEasing
 import android.app.role.RoleManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
+import android.content.IntentFilter
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -54,6 +63,25 @@ class MainActivity : ComponentActivity() {
     private val iconCache = android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(128)
     override fun onTrimMemory(level: Int) { super.onTrimMemory(level); if(level >= 10) iconCache.evictAll() }
     private var awaitingAppReturn = false
+    private var appsDirty = true
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val displayState = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                awaitingAppReturn = false
+                suspendHomeWork()
+            } else if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                updateHomeWork()
+            }
+        }
+    }
+    private val packageChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_PACKAGE_REMOVED &&
+                intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            refreshApps()
+        }
+    }
     private val returnRevision = mutableIntStateOf(0)
     private val foreground = mutableStateOf(false)
     private val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
@@ -69,16 +97,61 @@ class MainActivity : ComponentActivity() {
     private val prefsRevision = mutableIntStateOf(0)
     private val prefs by lazy { getSharedPreferences("nova", MODE_PRIVATE) }
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(this, displayState, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, packageChanges, IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
         pendingWidget = savedInstanceState?.getInt("pendingWidget", -1) ?: -1
         widgetId.intValue = prefs.getInt("widgetId", -1)
         extraWidgets.value = prefs.getStringSet("extraWidgets", emptySet()).orEmpty().mapNotNull { it.toIntOrNull() }.filter { it >= 0 }
         setContent { val light = androidx.compose.foundation.isSystemInDarkTheme().not() && prefs.getBoolean("autoTheme",false); MaterialTheme(colorScheme = if(light) lightColorScheme(onBackground=Color.White,onSurface=Color.White) else darkColorScheme()) { key(prefsRevision.intValue) { Launcher() } } }
     }
     override fun onSaveInstanceState(outState: Bundle) { outState.putInt("pendingWidget",pendingWidget); super.onSaveInstanceState(outState) }
-    override fun onResume() { super.onResume(); foreground.value=true; if(awaitingAppReturn) { awaitingAppReturn=false; returnRevision.intValue++ }; refreshApps(); permissionRevision.intValue++ }
-    override fun onPause() { foreground.value=false; super.onPause() }
-    override fun onDestroy() { scan?.cancel(true); executor.shutdownNow(); super.onDestroy() }
+    override fun onResume() {
+        super.onResume()
+        updateHomeWork()
+        if (awaitingAppReturn && foreground.value) returnRevision.intValue++
+        awaitingAppReturn = false
+    }
+
+    override fun onPause() {
+        suspendHomeWork()
+        super.onPause()
+    }
+
+    private fun updateHomeWork() {
+        foreground.value = power.isInteractive
+        permissionRevision.intValue++
+        if (foreground.value && appsDirty) refreshApps()
+    }
+
+    private fun suspendHomeWork() {
+        foreground.value = false
+        if (scan != null) {
+            generation++
+            scan?.cancel(true)
+            scan = null
+            appsDirty = true
+        }
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(displayState)
+        unregisterReceiver(packageChanges)
+        scan?.cancel(true)
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
     override fun onStart() { super.onStart(); runCatching { widgetHost.startListening() } }
     override fun onStop() { runCatching { widgetHost.stopListening() }; super.onStop() }
     private fun openSetting(intent: Intent) { runCatching { startActivity(intent) }.onFailure { Toast.makeText(this,"Setting unavailable",Toast.LENGTH_SHORT).show() } }
@@ -136,6 +209,8 @@ class MainActivity : ComponentActivity() {
         } finally { parser.close() }
     }.getOrNull()
     private fun refreshApps() {
+        appsDirty = true
+        if (!foreground.value) return
         val ticket = ++generation
         scan?.cancel(true)
         scan = executor.submit {
@@ -146,13 +221,19 @@ class MainActivity : ComponentActivity() {
                     if(Thread.currentThread().isInterrupted) return@submit
                     runCatching { val component = ComponentName(r.activityInfo.packageName,r.activityInfo.name); AppEntry(r.loadLabel(packageManager).toString(), component,(prefs.getString("pack", "") + component.flattenToString() + r.activityInfo.applicationInfo.sourceDir + packageManager.getPackageInfo(component.packageName,0).lastUpdateTime).let { cacheKey -> iconCache.get(cacheKey) ?: (packedIcon(component) ?: r.loadIcon(packageManager)).toBitmap(size,size).asImageBitmap().also { iconCache.put(cacheKey,it) } }) }.getOrNull()
                 }.distinctBy { it.component }.sortedBy { it.label.lowercase(Locale.ROOT) }
-            runOnUiThread { if(!isDestroyed && ticket == generation) apps.value = result }
+            runOnUiThread {
+                if (!isDestroyed && ticket == generation) {
+                    scan = null
+                    appsDirty = false
+                    apps.value = result
+                }
+            }
         }
     }
     private fun openApp(app: AppEntry, animate: Boolean) {
         runCatching {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            awaitingAppReturn = animate
+            awaitingAppReturn = animate && power.isInteractive
             if(animate) startActivity(intent, ActivityOptions.makeCustomAnimation(this, R.anim.nova_app_enter, R.anim.nova_home_exit).toBundle())
             else startActivity(intent)
         }.onFailure { awaitingAppReturn=false; Toast.makeText(this,"Unable to open app",Toast.LENGTH_SHORT).show() }
@@ -193,7 +274,7 @@ class MainActivity : ComponentActivity() {
             } else returnProgress.snapTo(1f)
         }
         val motion = systemMotion && !reduceMotion && (effective == "Quality" || (effective == "Custom" && customMotion))
-        val useBlur = !lite && (effective != "Custom" || customBlur)
+        val useBlur = !lite && (effective == "Quality" || (effective == "Custom" && customBlur))
         val active = foreground.value
         var page by remember { mutableStateOf(if(prefs.getBoolean("setupDone",false)) "home" else "setup") }
         var query by remember { mutableStateOf("") }
@@ -217,11 +298,16 @@ class MainActivity : ComponentActivity() {
         val isHome = remember(revision) { android.os.Build.VERSION.SDK_INT >= 29 && getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_HOME) }
         var brightness by remember(revision) { mutableFloatStateOf(Settings.System.getInt(contentResolver,Settings.System.SCREEN_BRIGHTNESS,128).coerceIn(0,255)/255f) }
         var now by remember { mutableStateOf(Date()) }
-        LaunchedEffect(active, motion, page) { if(active) while(true) { now = Date(); delay(if(!motion || page != "home") 60000L - now.time % 60000L else 1000L) } }
+        LaunchedEffect(active) {
+            while (active) {
+                now = Date()
+                delay(60_000L - now.time % 60_000L)
+            }
+        }
         LaunchedEffect(homeReset.intValue) { if(homeReset.intValue>0) { page="home"; query="" } }
         BackHandler(page != "home" || query.isNotEmpty()) { page="home"; query="" }
-        val time = SimpleDateFormat("HH:mm",Locale.getDefault()).format(now)
-        val date = SimpleDateFormat("EEEE, d MMMM",Locale.getDefault()).format(now)
+        val time = remember(now) { android.text.format.DateFormat.getTimeFormat(this).format(now) }
+        val date = remember(now) { SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(now) }
         val wallpaperColor = remember(revision) { if(android.os.Build.VERSION.SDK_INT >= 27 && prefs.getBoolean("adaptiveColors",false)) runCatching { WallpaperManager.getInstance(this).getWallpaperColors(WallpaperManager.FLAG_SYSTEM)?.primaryColor?.toArgb() }.getOrNull() else null }
         val colors = wallpaperColor?.let { listOf(Color(0xFF10152B),Color(it),Color(0xFF171D36)) } ?: palettes[palette]
         val corner = prefs.getFloat("corner",24f).coerceIn(8f,40f)
@@ -258,20 +344,25 @@ class MainActivity : ComponentActivity() {
             }},confirmButton={TextButton(onClick={selected=null}) { Text("Done") }})
         }
         Box(Modifier.fillMaxSize()) {
-        // RenderEffect-backed blur of the animated in-app backdrop, not the system wallpaper.
-        val phase = if(motion && active) (now.time % 60000L) / 60000f else 0f
-        val effectiveBlur = if(effective == "Balanced") blur.coerceAtMost(16f) else blur
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(colors)).then(if(!useBlur) Modifier else Modifier.blur(effectiveBlur.dp))) {
+        val phase = remember { mutableFloatStateOf(0f) }
+        LaunchedEffect(active, motion, page) {
+            while (active && motion && page == "home") {
+                phase.floatValue = (android.os.SystemClock.elapsedRealtime() % 60_000L) / 60_000f
+                delay(1_000L)
+            }
+        }
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(colors)).then(if (!useBlur || !active) Modifier else Modifier.blur(blur.dp))) {
             if(!lite) {
             androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-                drawCircle(colors[1],size.width*.55f,Offset(size.width*(.25f+.5f*kotlin.math.sin(phase*6.283185f)),size.height*.28f))
+                drawCircle(colors[1],size.width*.55f,Offset(size.width*(.25f+.5f*kotlin.math.sin(phase.floatValue * 6.283185f)),size.height*.28f))
                 drawCircle(colors[2],size.width*.7f,Offset(size.width*.8f,size.height*.8f))
             }
         }
         }
         val glass = Modifier.clip(RoundedCornerShape(corner.dp)).background(Color.White.copy(alpha=opacity)).border(1.dp,Color.White.copy(alpha=.22f),RoundedCornerShape(corner.dp))
-        Column(Modifier.fillMaxSize().graphicsLayer { val p = returnProgress.value; scaleX = .94f + .06f*p; scaleY = scaleX; alpha = .80f + .20f*p }.padding(20.dp)) {
+        Column(Modifier.fillMaxSize().graphicsLayer { val p = if (active && page == "home") returnProgress.value else 1f; scaleX = .94f + .06f*p; scaleY = scaleX; alpha = .80f + .20f*p }.padding(20.dp)) {
             if(page == "setup") {
+                Image(painterResource(R.drawable.nova_logo), contentDescription = null, modifier = Modifier.size(64.dp))
                 Text("Welcome to NovaFlow",fontSize=30.sp)
                 Text("Choose NovaFlow as your home app. Optional permissions can be enabled later.")
                 Button(onClick={chooseHome()}) { Text("Choose default launcher") }
@@ -290,10 +381,56 @@ class MainActivity : ComponentActivity() {
                     Button(onClick={prefsRevision.intValue++}) { Text("Apply appearance settings") }
                 }
             } else if(page == "home") {
-                Row(verticalAlignment=Alignment.CenterVertically) { Text("NovaFlow",fontSize=18.sp,modifier=Modifier.weight(1f).pointerInput(doubleAction) { detectTapGestures(onDoubleTap={ if(doubleAction!="none") page=doubleAction }) }.pointerInput(swipeAction) { var drag=0f; detectVerticalDragGestures(onDragStart={drag=0f},onVerticalDrag={change,amount->change.consume();drag+=amount},onDragEnd={if(drag>60 && swipeAction!="none") page=swipeAction}) }); TextButton(onClick={volumePanel=true}) { Text("Volume") }; TextButton(onClick={page="control"}) { Text("Control") }; TextButton(onClick={page="settings"}) { Text("Settings") } }
-                if("Clock" in widgets) Column(glass.fillMaxWidth().padding(14.dp)) { Text(time,fontSize=54.sp,fontWeight=FontWeight.Light); Text(date) }
-                if("Battery" in widgets) { val battery = getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY); Text(if(battery in 0..100) "Battery  $battery%" else "Battery unavailable",modifier=glass.fillMaxWidth().padding(12.dp)) }
-                if("Date" in widgets) Text(date,modifier=glass.fillMaxWidth().padding(12.dp))
+                val accent = Color(0xFFC9C3FF)
+                val swipeThreshold = with(LocalDensity.current) { 60.dp.toPx() }
+                val indexByLetter = remember(shown, labels) {
+                    buildMap<String, Int> {
+                        shown.forEachIndexed { index, app ->
+                            val letter = label(app).trimStart().firstOrNull()?.uppercase().orEmpty()
+                            putIfAbsent(if (letter.firstOrNull()?.isLetter() == true) letter else "#", index + 1)
+                        }
+                    }.toSortedMap()
+                }
+                val blocked = prefs.getStringSet("blockedNotifications", emptySet()).orEmpty()
+                val iconOverrides = remember(individualIcons) {
+                    individualIcons.associate { it.substringBefore('|') to it.substringAfter('|') }
+                }
+                Row(Modifier.fillMaxSize()) {
+                    LazyColumn(state = state, modifier = Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
+                        item(key = "home-header") {
+                            Column(Modifier.padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .pointerInput(doubleAction) {
+                                            detectTapGestures(onDoubleTap = { if (doubleAction != "none") page = doubleAction })
+                                        }
+                                        .pointerInput(swipeAction, swipeThreshold) {
+                                            var drag = 0f
+                                            detectVerticalDragGestures(
+                                                onDragStart = { drag = 0f },
+                                                onVerticalDrag = { change, amount -> change.consume(); drag += amount },
+                                                onDragEnd = { if (drag > swipeThreshold && swipeAction != "none") page = swipeAction }
+                                            )
+                                        }
+                                ) {
+                                    Image(painterResource(R.drawable.nova_logo), null, Modifier.size(34.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("NovaFlow", color = accent, fontWeight = FontWeight.SemiBold)
+                                }
+                                if ("Clock" in widgets) Text(time, fontSize = 48.sp, fontWeight = FontWeight.Light)
+                                if ("Clock" in widgets || "Date" in widgets) Text(date, color = accent)
+                                if ("Battery" in widgets) {
+                                    val battery = remember(now) {
+                                        getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                                    }
+                                    Text(if (battery in 0..100) "Battery  $battery%" else "Battery unavailable", fontSize = 13.sp)
+                                }
+                                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                    TextButton(onClick = { volumePanel = true }) { Text("Volume") }
+                                    TextButton(onClick = { page = "control" }) { Text("Control") }
+                                    TextButton(onClick = { page = "settings" }) { Text("Settings") }
+                                }
                 if(widgetId.intValue >= 0 || extraWidgets.value.isNotEmpty()) {
                     (listOf(widgetId.intValue)+extraWidgets.value).filter { it>=0 }.distinct().let { ids -> Row(Modifier.horizontalScroll(rememberScrollState())) { ids.forEach { id ->
                     val info=runCatching { android.appwidget.AppWidgetManager.getInstance(this@MainActivity).getAppWidgetInfo(id) }.getOrNull()
@@ -309,17 +446,54 @@ class MainActivity : ComponentActivity() {
                     Row(Modifier.horizontalScroll(rememberScrollState())) { destinations.filterKeys { it.contains(query,true) }.forEach { (name,target)-> TextButton(onClick={page=target}) { Text(name) } }; TextButton(onClick={openSetting(Intent(Intent.ACTION_VIEW,android.net.Uri.parse("content://contacts/people")))}) { Text("Contacts") } }
                 }
                 Row(glass.horizontalScroll(rememberScrollState())) { TextButton(onClick={folder=""}) { Text(if(folder.isEmpty()) "✓ All" else "All") }; folders.map { it.substringBefore('|') }.distinct().sorted().forEach { name -> TextButton(onClick={folder=name}) { Text(if(folder==name) "✓ $name" else name) } } }
-                Row(Modifier.weight(1f)) {
-                    LazyColumn(state=state,modifier=Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-                        items(shown,key={it.component.flattenToString()}) { app ->
-                            Row(Modifier.fillMaxWidth().background(Color.White.copy(alpha=.10f),RoundedCornerShape(18.dp)).combinedClickable(onClick={openApp(app, animateApps)},onLongClick={if(prefs.getBoolean("haptics",false)) window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);selected=app}).padding(if(compact) 5.dp else 10.dp),verticalAlignment=Alignment.CenterVertically) {
-                                Image(app.icon,contentDescription=null,modifier=Modifier.size(if(compact) 30.dp else 38.dp).clip(if((individualIcons.firstOrNull { it.substringBefore('|')==app.component.flattenToString() }?.substringAfter('|') ?: iconStyle)=="Circle") RoundedCornerShape(50) else if((individualIcons.firstOrNull { it.substringBefore('|')==app.component.flattenToString() }?.substringAfter('|') ?: iconStyle)=="Rounded") RoundedCornerShape(12.dp) else RoundedCornerShape(0.dp))); Spacer(Modifier.width(12.dp)); Text(label(app),modifier=Modifier.weight(1f)); if(badges && messageEnabled) { val count=if(app.component.packageName in prefs.getStringSet("blockedNotifications",emptySet()).orEmpty()) 0 else MessageListener.counts.value[app.component.packageName] ?: 0; if(count>0) Text(" $count ") }; if(app.component.flattenToString() in favorites) Text("★")
+                            }
+                        }
+                        items(shown, key = { it.component.flattenToString() }) { app ->
+                            val id = app.component.flattenToString()
+                            val shape = when (iconOverrides[id] ?: iconStyle) {
+                                "Circle" -> RoundedCornerShape(50)
+                                "Rounded" -> RoundedCornerShape(12.dp)
+                                else -> RoundedCornerShape(0.dp)
+                            }
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = if (compact) 48.dp else 56.dp)
+                                    .combinedClickable(
+                                        onClick = { openApp(app, animateApps) },
+                                        onLongClick = {
+                                            if (prefs.getBoolean("haptics", false)) window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                            selected = app
+                                        }
+                                    ).padding(horizontal = 4.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Image(app.icon, null, Modifier.size(if (compact) 28.dp else 34.dp).clip(shape))
+                                Spacer(Modifier.width(14.dp))
+                                Text(label(app), Modifier.weight(1f), fontSize = if (compact) 16.sp else 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (badges && messageEnabled && app.component.packageName !in blocked) {
+                                    val count = MessageListener.counts.value[app.component.packageName] ?: 0
+                                    if (count > 0) Text(" $count ", color = accent)
+                                }
+                                if (id in favorites) Text("★", color = accent)
                             }
                         }
                     }
-                    Column(Modifier.width(30.dp).fillMaxHeight().verticalScroll(rememberScrollState()),horizontalAlignment=Alignment.CenterHorizontally) { ('A'..'Z').forEach { letter -> Text(letter.toString(),fontSize=12.sp,modifier=Modifier.clickable { val index=shown.indexOfFirst { label(it).startsWith(letter.toString(),true) }; if(index>=0) scope.launch { if(lite || reduceMotion) state.scrollToItem(index) else state.animateScrollToItem(index) } }.padding(vertical=3.dp,horizontal=6.dp)) } }
+                    if (indexByLetter.isNotEmpty()) {
+                        LazyColumn(Modifier.width(40.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                            items(indexByLetter.entries.toList(), key = { it.key }) { (letter, index) ->
+                                Box(
+                                    Modifier.fillMaxWidth().height(32.dp).clickable {
+                                        scope.launch {
+                                            if (lite || reduceMotion || !systemMotion) state.scrollToItem(index)
+                                            else state.animateScrollToItem(index)
+                                        }
+                                    },
+                                    contentAlignment = Alignment.Center
+                                ) { Text(letter, color = accent, fontSize = 12.sp) }
+                            }
+                        }
+                    }
                 }
-                Text("Hold an app to customize",fontSize=12.sp,color=Color.White.copy(alpha=.7f))
             } else if(page == "filters") {
                 TextButton(onClick={page="settings"}) { Text("Back") }; Text("Notification filters",fontSize=28.sp); var blocked by remember { mutableStateOf(prefs.getStringSet("blockedNotifications",emptySet()).orEmpty().toSet()) }; LazyColumn(Modifier.weight(1f)) { items(entries.distinctBy { it.component.packageName }) { app -> val pkg=app.component.packageName; Row(verticalAlignment=Alignment.CenterVertically) { Text(app.label,Modifier.weight(1f)); Switch(pkg !in blocked,{ enabled -> blocked=if(enabled) blocked-pkg else blocked+pkg; prefs.edit().putStringSet("blockedNotifications",blocked).apply() }) } } }
             } else if(page == "messages") {
